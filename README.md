@@ -1,184 +1,121 @@
 # KillSwitch v3
 
-**A multi-OS, multi-tier data destruction framework — proof of concept.**
-
 > "I haven't tested the NUCLEAR tier because I don't want to cut my own head off."
-> — The author
 
 Built by [castilloworks.ai](https://castilloworks.ai)
 
 ---
 
-## What this is
+KillSwitch is a data destruction toolkit. You run it on a machine you're done with — before you sell it, hand it back to a lease, decommission it, or just need it gone cleanly. It covers Linux, macOS, Windows, and ChromeOS, and it comes in five tiers from a basic user-data wipe up to scorched earth.
 
-KillSwitch is a data sanitization toolkit designed to permanently destroy data on a machine before disposal, decommissioning, or in a privacy emergency. It covers four operating systems across five destruction tiers.
+This is a proof of concept. The NUCLEAR tier is written and has been reviewed for correctness, but I have not run it on live hardware. Deliberately. The lower tiers (LITE through EXTREME) are stubs — the architecture is laid out, the implementation is open for community contribution.
 
-This is a **proof of concept release**. The NUCLEAR tier scripts have been written, reviewed for correctness, and patched — but have not been executed on live hardware. The lower tiers (LITE through EXTREME) are architectural stubs open for community contribution.
-
-**Read everything before you run anything.**
+If you're here to read the code, understand what it does, or help build it out, welcome. If you're about to run NUCLEAR on something, make sure you know what you're doing and that you've read this top to bottom first.
 
 ---
 
-## Operating Systems
+## Structure
 
-| OS | Folder |
-|---|---|
-| Linux | `/linux` |
-| macOS | `/macos` |
-| Windows | `/windows` |
-| ChromeOS | `/chromeos` |
+Four folders, one per OS. Five tiers per OS.
 
----
-
-## Tiers
-
-| Tier | Status | What it targets |
-|---|---|---|
-| **LITE** | Stub — open for contribution | User files, browser data, basic traces |
-| **PRO** | Stub — open for contribution | LITE + logs, temp files, swap |
-| **CORPORATE** | Stub — open for contribution | PRO + free space overwrite, audit trails |
-| **EXTREME** | Stub — open for contribution | CORPORATE + multi-pass overwrite, shadow copies |
-| **NUCLEAR** | Written + reviewed — **untested on live hardware** | Full disk wipe, boot destruction, firmware/NVRAM, self-destruct |
-
----
-
-## Safety mechanism
-
-Every NUCLEAR script defaults to **TEST MODE**. Nothing destructive runs unless you explicitly pass `--live`.
-
-```bash
-# Safe — prints what it would do, touches nothing
-bash KillSwitch_Linux_NUCLEAR.sh
-
-# Live — irreversible, no recovery
-bash KillSwitch_Linux_NUCLEAR.sh --live
+```
+linux/      macOS/      windows/      chromeos/
+  LITE        LITE        LITE          LITE
+  PRO         PRO         PRO           PRO
+  CORPORATE   CORPORATE   CORPORATE     CORPORATE
+  EXTREME     EXTREME     EXTREME       EXTREME
+  NUCLEAR     NUCLEAR     NUCLEAR       NUCLEAR
 ```
 
-**Windows exception: runs immediately upon execution as Administrator. Read the script first.**
+| Tier | Status | Scope |
+|---|---|---|
+| LITE | Stub | User files, browser data, surface traces |
+| PRO | Stub | LITE + swap, logs, temp files |
+| CORPORATE | Stub | PRO + free space overwrite, audit trails |
+| EXTREME | Stub | CORPORATE + multi-pass overwrite, shadow copies |
+| NUCLEAR | Written, reviewed, untested | Full disk, boot, firmware, NVRAM, self-destruct |
 
 ---
 
-## NUCLEAR — What each script does and why it works
+## Before you run anything
+
+Every NUCLEAR script defaults to test mode. Without `--live` it prints what it would do and exits — nothing is touched.
+
+```bash
+bash KillSwitch_Linux_NUCLEAR.sh           # safe, shows detected hardware
+bash KillSwitch_Linux_NUCLEAR.sh --live    # live, irreversible
+```
+
+Run without `--live` first. On Linux and ChromeOS it will tell you exactly which storage devices it detected so there are no surprises.
+
+**Windows is the exception.** The `.bat` file executes as soon as you run it as Administrator. Read it before you double-click anything.
+
+---
+
+## How NUCLEAR works, per OS
 
 ### Linux
 
-**Wipe sequence:**
-1. `swapoff -a` + `drop_caches` — flushes all in-memory data to prevent RAM artifacts
-2. Swap partitions wiped with `dd urandom` before disk wipe
-3. 3-pass disk wipe (`urandom → zero → urandom`) on all detected devices — covers SATA (`sd`), NVMe (`nvme`), eMMC (`mmcblk`), virtio (`vd`), and IDE (`hd`)
-4. MBR + first 100MB overwritten separately — destroys all partition tables and boot sectors
-5. EFI variables cleared via `chattr -i` + deletion (removes immutable flag first)
-6. GRUB and `/boot` overwritten + deleted
-7. Logs, journal, shell history, cache wiped
-8. Self-deletes, `sync`, then `echo o > /proc/sysrq-trigger` — forced immediate power off, no shutdown hooks run
+The script starts by disabling swap and flushing the kernel cache — that clears RAM artifacts before anything else runs. Swap partitions get wiped separately with `dd urandom` first, then the main loop detects every block device on the system: SATA (`sd`), NVMe (`nvme`), eMMC (`mmcblk`), virtio (`vd`), and IDE (`hd`). Each one gets three passes — random, zero, random. After the loop, the MBR and the first 100MB of each disk get another targeted pass to make sure partition tables and boot sectors are gone regardless of what the loop caught.
 
-**Why it's unrecoverable:** Three passes of random data on modern SSDs and HDDs renders magnetic/flash data forensically unrecoverable. Partition table and bootloader destruction means no entry point for recovery tools. EFI variable wipe removes stored boot device preferences and platform keys.
+EFI variables are cleared by stripping the immutable flag off each file in `/sys/firmware/efi/efivars/` with `chattr -i` before deleting them. Skipping that step is a common mistake — the files are write-protected by default and the deletion silently fails without it.
 
-**Known limitation:** Requires root. EFI variable wipe may still fail on some locked firmware implementations.
+The boot directory gets overwritten with `dd urandom` then deleted. Logs, journal, shell history, and cache are wiped. The script deletes itself, calls `sync`, and then `echo o > /proc/sysrq-trigger` — an immediate forced power-off that bypasses every shutdown hook so nothing can write anything back.
+
+**Limitation:** Requires root. On some hardware with locked firmware, EFI variable deletion will fail silently even with the immutable flag stripped.
 
 ---
 
 ### macOS
 
-**Wipe sequence:**
-1. Secure Enclave / xART key erasure via `xartutil --erase-all` — **most critical step**: destroys the hardware encryption key, making all encrypted data permanently unreadable regardless of what else succeeds
-2. **Intel Macs:** 3-pass `dd urandom` on all detected disks + `diskutil secureErase 4` (7-pass DOD wipe)
-3. **Apple Silicon (M1/M2/M3/M4):** APFS container destruction via `diskutil apfs deleteContainer` + `dd urandom` overwrite
-4. NVRAM cleared via `nvram -c`
-5. Preboot volume wiped
-6. User data, caches, logs, shell history deleted
-7. FileVault disabled, `sync`, `halt -q`
+The most important step happens first: `xartutil --erase-all`. On any Mac with a T2 chip or Apple Silicon, the internal SSD is hardware-encrypted and the key lives in the Secure Enclave. Destroying that key makes the ciphertext on the drive permanently unreadable — even if someone physically removes the NAND and puts it in another machine, they have garbage. That one command is arguably more thorough than any amount of disk overwriting.
 
-**Why it's unrecoverable (Intel):** 3-pass random + 7-pass DOD wipe covers all data layers. NVRAM clear removes boot preferences and stored keys.
+From there, the script branches based on architecture. On Intel Macs it dynamically detects all connected disks, does a 3-pass `dd urandom` wipe on each, then runs `diskutil secureErase 4` — a 7-pass DOD wipe — as a second layer. On Apple Silicon it destroys all APFS containers via `diskutil apfs deleteContainer` and overwrites the internal disk with `dd urandom`. NVRAM is cleared, the Preboot volume is wiped, user data and logs are deleted, and the machine is halted.
 
-**Why it's unrecoverable (Apple Silicon):** The internal SSD uses hardware encryption tied to the Secure Enclave. Once `xartutil --erase-all` destroys the encryption key, the ciphertext on the drive is permanently meaningless — even with physical access to the NAND chips. This is the same mechanism Apple uses in their own Erase All Content and Settings feature.
-
-**Known limitation:** `xartutil` may require SIP disabled or Recovery OS. Apple Silicon full internal wipe from a running OS is limited by design — for 100% completion, use DFU mode + Apple Configurator 2. The encryption key destruction still renders data unrecoverable in practice.
+**Limitation:** `xartutil` requires either SIP disabled or running from Recovery OS — it may fail silently from a standard boot. For Apple Silicon, a complete internal SSD wipe from a running OS isn't possible by design; the encryption key destruction is what matters, and that holds. If you need 100% certainty on Apple Silicon internal storage, use DFU mode with Apple Configurator 2.
 
 ---
 
 ### Windows
 
-**Wipe sequence:**
-1. Volume Shadow Copy destruction — `vssadmin` + `wmic` dual approach eliminates all restore points
-2. Hibernation disabled — removes `hiberfil.sys` (contains full RAM snapshot)
-3. Pagefile wipe scheduled at shutdown via registry (`ClearPageFileAtShutdown`)
-4. All user profiles deleted via `takeown` + `icacls` + `rd /s /q`
-5. All Windows event logs cleared via `wevtutil`
-6. Registry forensic trails wiped (RecentDocs, RunMRU, TypedPaths, UserAssist)
-7. Free space overwritten on all drives via `cipher /w` (3-pass DOE standard)
-8. PowerShell cryptographic RNG fill — additional random pass on all fixed drives
-9. `diskpart`: partition table removed from disk 0 (system), full zero wipe (`clean all`) on disks 1+
-10. Self-deletes, forced shutdown
+Windows is the messiest platform to wipe from a running session because the OS actively holds locks on its own critical files. The script works around this methodically.
 
-**Why it's unrecoverable:** VSS destruction eliminates shadow copy recovery. Cipher /w + PowerShell RNG fill covers all unallocated space. Partition table removal on the system disk makes it unbootable and structurally unreadable without forensic tools. Secondary drives are fully zeroed.
+Shadow copies are destroyed first using both `vssadmin` and `wmic` — two separate calls because neither one is fully reliable on all Windows versions. Hibernation is disabled and `hiberfil.sys` is gone. The pagefile can't be deleted while Windows is running, so instead the script sets `ClearPageFileAtShutdown` in the registry — it gets wiped on the forced shutdown at the end.
 
-**Known limitation:** The system drive (C:) cannot be sector-wiped while Windows is running from it. `diskpart clean` removes the partition table but does not overwrite every sector. For complete C: wipe, boot from external media and run `diskpart clean all` manually. This script destroys all accessible data and makes the system non-functional — it just cannot guarantee zero-fill at the sector level on the boot drive.
+All user profiles are taken over with `takeown`, permissions are reset, and they're removed with `rd /s /q` (not `del` — `del` leaves directories behind). Every Windows event log is cleared via `wevtutil`. Registry keys that track recently opened files, typed paths, run history, and user activity are deleted. Free space on every available drive is overwritten with `cipher /w` — the built-in 3-pass DOE standard — followed by a PowerShell pass using a cryptographic RNG to fill remaining space.
+
+At the end, `diskpart` removes the partition table from disk 0 and runs `clean all` (full sector zero wipe) on any secondary drives. The script deletes itself and forces an immediate shutdown.
+
+**Limitation:** Disk 0 (the drive Windows boots from) cannot be sector-wiped while the OS is running. `diskpart clean` removes the partition table and makes it unbootable, but it doesn't overwrite every sector. Everything accessible gets destroyed — it's the raw disk blocks underneath the running OS that can't be reached. For a complete C: wipe, boot from external media and run `diskpart clean all` against disk 0.
 
 ---
 
 ### ChromeOS
 
-**Wipe sequence:**
-1. Auto-detects storage type — NVMe (`/dev/nvme0n1`) or eMMC (`/dev/mmcblk0`)
-2. 3-pass `dd urandom` wipe on detected storage device
-3. TPM cleared via `tpmc clear` + NV index removal — removes all stored keys and certificates
-4. Firmware overwrite via `flashrom` — generates random data matching chip size, writes it (requires hardware write protection disabled)
-5. Embedded controller reboot via `ectool reboot_ec`
-6. User data, logs, history wiped
-7. Self-deletes, `sync`, force reboot via sysrq
+ChromeOS is locked down by default. This script only works in Developer Mode — in standard consumer mode most of these commands will be blocked without any error message. That's the first thing to verify.
 
-**Why it's unrecoverable:** 3-pass random wipe + TPM key destruction eliminates both data and the cryptographic keys needed to interpret it. Firmware overwrite prevents OS-level recovery tools from loading.
+The script detects storage type automatically: NVMe (`/dev/nvme0n1`) on newer Chromebooks, eMMC (`/dev/mmcblk0`) on older ones. Whatever it finds gets three passes of `dd urandom`. The TPM is cleared with `tpmc clear` and the NV index is removed, which wipes stored keys and certificates. User data, logs, and history are deleted.
 
-**Known limitation:** Requires Developer Mode. Most commands are blocked in standard consumer ChromeOS. Hardware write protection (WP screw or CR50 chip) must be physically disabled for firmware wipe — `flashrom` will fail silently otherwise. Script detects and reports this.
+For firmware: the script checks the chip size via `flashrom`, generates a random-data image of that exact size, and writes it. This requires hardware write protection to be physically disabled — either the WP screw or the CR50 security chip. If write protection is on, `flashrom` will fail. The script checks for this and reports it rather than silently continuing. The embedded controller is rebooted via `ectool reboot_ec`. The script self-deletes and triggers a force reboot.
 
----
-
-## Running in test mode first (recommended)
-
-Every NUCLEAR script runs a safe simulation when called without `--live`. On Linux and ChromeOS it also prints what hardware it detected so you know what would be targeted before committing.
-
-```bash
-# See what the script detects on your system without touching anything
-bash KillSwitch_Linux_NUCLEAR.sh
-bash KillSwitch_ChromeOS_NUCLEAR.sh
-```
-
----
-
-## Legitimate use cases
-
-- Wiping a personal device before selling or donating
-- Decommissioning corporate or leased hardware
-- Emergency privacy destruction
-- Security research and forensic testing
-- Understanding OS-level data destruction mechanisms
+**Limitation:** Developer Mode required. Hardware write protection must be physically disabled for firmware wipe. NVMe detection was added in this version — older script versions only targeted eMMC and would miss the storage device entirely on newer Chromebooks.
 
 ---
 
 ## Contributing
 
-The lower tiers (LITE through EXTREME) are open stubs. Contributions welcome across all four OS platforms.
+The four NUCLEAR scripts are the foundation. What's missing is everything between doing nothing and going nuclear — the LITE through EXTREME tiers are empty shells waiting for implementation.
 
-**Priority targets:**
-- Linux LITE → EXTREME implementation
-- macOS LITE → EXTREME implementation
-- Windows LITE → EXTREME (PowerShell preferred over batch)
-- VM-based testing of NUCLEAR behavior on any platform
-- Apple Silicon DFU mode companion script
+If you have solid knowledge of data sanitization on any of these platforms, contributions are open. PowerShell is preferred over batch for any new Windows work. VM testing of NUCLEAR behavior on any platform would be valuable — it can't replicate firmware paths but it can validate the rest of the logic before anyone runs it on real hardware.
+
+An Apple Silicon DFU mode companion script that walks through the Configurator 2 process would round out the macOS side properly.
 
 ---
 
 ## Disclaimer
 
-This software is provided for educational and research purposes. You are solely responsible for any use of these scripts. The author accepts no liability for data loss, hardware damage, or any other consequence. Do not run any script on hardware you do not own or have explicit authorization to wipe.
+These scripts will destroy data. Run them on hardware you own and intend to wipe. Don't run them on anything else. The author is not responsible for what you do with this.
 
 ---
 
-## License
-
-MIT — free to use, modify, and share with attribution.
-
----
-
-*KillSwitch v3 — castilloworks.ai*
+MIT License — castilloworks.ai
