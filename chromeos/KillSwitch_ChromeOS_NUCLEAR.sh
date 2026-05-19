@@ -1,34 +1,94 @@
 #!/bin/bash
-# KillSwitch - ChromeOS NUCLEAR v3 (Default: TEST MODE)
-# Version: v3 | Recovery Risk: ~0%
-# Author: castilloworks.ai
+# KillSwitch - ChromeOS NUCLEAR v3
+# PROOF OF CONCEPT — UNTESTED ON LIVE HARDWARE
+# Recovery Risk: ~0% (with HW WP disabled) | Author: castilloworks.ai
+# Requires: Developer Mode enabled, root, crosh/VT2 terminal
+#
+# HARDWARE WRITE PROTECTION NOTE:
+#   Firmware wipe requires physical HW WP disabled (WP screw or CR50 command).
+#   Without it, flashrom will fail silently. All other wipe steps still execute.
 
 if [[ "$1" != "--live" ]]; then
   echo "[TEST MODE] Simulating ChromeOS Nuclear KillSwitch..."
+  echo ""
+  echo "REQUIREMENTS CHECKLIST:"
+  echo "  [?] Developer Mode enabled (Esc+Refresh+Power at boot)"
+  echo "  [?] Running from crosh (Ctrl+Alt+T) or VT2 (Ctrl+Alt+F2) as root"
+  echo "  [?] Hardware write protection disabled (optional — needed for firmware wipe)"
+  echo ""
+  echo "DEVICE DETECTION (what would be wiped):"
+  [ -b /dev/nvme0n1 ] && echo "  Storage: NVMe (/dev/nvme0n1)" || true
+  [ -b /dev/mmcblk0 ] && echo "  Storage: eMMC (/dev/mmcblk0)" || true
   exit 0
 fi
 
-# Full disk overwrite
-dd if=/dev/urandom of=/dev/mmcblk0 bs=1M status=progress
+if [[ $EUID -ne 0 ]]; then
+  echo "[KILLSWITCH] ERROR: Must be run as root."
+  exit 1
+fi
 
-# Firmware overwrite
-flashrom -p host --write /dev/zero > /dev/null 2>&1
+echo "[KILLSWITCH] ChromeOS NUCLEAR initiated."
 
-# Embedded controller reboot
-ectool reboot_ec
+# Detect storage device — NVMe (newer Chromebooks) or eMMC (older)
+DISK=""
+if [ -b /dev/nvme0n1 ]; then
+  DISK="/dev/nvme0n1"
+  echo "[KILLSWITCH] NVMe storage detected: $DISK"
+elif [ -b /dev/mmcblk0 ]; then
+  DISK="/dev/mmcblk0"
+  echo "[KILLSWITCH] eMMC storage detected: $DISK"
+else
+  echo "[KILLSWITCH] ERROR: No supported storage device found."
+  exit 1
+fi
 
-# TPM and log wipe
-tpmc clear
-tpmc nvundefine 0x1001
-rm -rf /home/chronos/user/* /var/* > /dev/null 2>&1
+# 3-pass disk wipe
+for pass in 1 2 3; do
+  echo "[KILLSWITCH] Disk wipe pass $pass/3 on $DISK..."
+  dd if=/dev/urandom of=$DISK bs=4M status=progress 2>/dev/null || true
+  sync
+done
+
+# TPM wipe — removes all stored keys
+echo "[KILLSWITCH] Clearing TPM..."
+tpmc clear 2>/dev/null || true
+tpmc nvundefine 0x1001 2>/dev/null || true
+
+# Firmware overwrite — only works if HW WP is disabled
+# Creates a random-data image matching the chip size, then writes it
+if command -v flashrom &>/dev/null; then
+  echo "[KILLSWITCH] Attempting firmware overwrite..."
+  CHIP_SIZE_KB=$(flashrom -p host 2>/dev/null | grep -oP '\d+(?=\s*kB)' | tail -1)
+  if [ -n "$CHIP_SIZE_KB" ]; then
+    dd if=/dev/urandom bs=1024 count="$CHIP_SIZE_KB" of=/tmp/ks_fw.bin 2>/dev/null
+    flashrom -p host --write /tmp/ks_fw.bin 2>/dev/null && \
+      echo "[KILLSWITCH] Firmware wiped." || \
+      echo "[KILLSWITCH] Firmware wipe failed — hardware write protection likely enabled."
+    rm -f /tmp/ks_fw.bin
+  else
+    echo "[KILLSWITCH] Could not determine chip size — firmware wipe skipped."
+  fi
+else
+  echo "[KILLSWITCH] flashrom not found — firmware wipe skipped."
+fi
+
+# Reboot embedded controller
+ectool reboot_ec 2>/dev/null || true
+
+# User data and logs
+rm -rf /home/chronos/user/* /home/chronos/.config 2>/dev/null
+rm -rf /var/log/* /tmp/* /var/tmp/* 2>/dev/null
 history -c 2>/dev/null
 rm -f ~/.bash_history 2>/dev/null
 
 # Breadcrumb tag (non-executing)
 : <<'cwrks.ai'
-KillSwitch ChromeOS NUCLEAR v3 — attribution: castilloworks.ai
+KillSwitch ChromeOS NUCLEAR v3 — castilloworks.ai
 cwrks.ai
-'>>
 
 # Self-destruct
 rm -- "$0"
+sync
+
+# Force reboot
+echo b > /proc/sysrq-trigger 2>/dev/null || reboot -f
