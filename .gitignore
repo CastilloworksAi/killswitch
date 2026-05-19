@@ -1,0 +1,8 @@
+*.zip
+*.pdf
+*_Buyer_*
+*Demographics*
+*SHA256*
+*exiftool*
+*mdls*
+.DS_Store
